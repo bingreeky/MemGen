@@ -262,7 +262,7 @@ import torch.distributed as dist
 
 def gather_objects(obj):
     if not dist.is_initialized():
-        return obj
+        return [obj]
     gathered = [None for _ in range(dist.get_world_size())]
     dist.all_gather_object(gathered, obj)
     return gathered

@@ -16,7 +16,8 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.utils.data import Dataset
 from accelerate.utils import gather_object
 
-from interactions.base_interaction import InteractionDataProto
+from data.base_env import DynamicEnv
+from interactions.base_interaction import InteractionDataProto, InteractionManager
 from interactions.tensor_utils import TensorHelper, TensorConfig
 
 from memgen.trainer.utils import (
@@ -43,6 +44,9 @@ class TriggerGRPOTrainer(GRPOTrainer):
         optimizers: tuple[Optional[torch.optim.Optimizer], Optional[torch.optim.lr_scheduler.LambdaLR]] = (None, None),
         peft_config: Optional[PeftConfig] = None,
         generation_config=None,
+        env_class=None,
+        env_main_config=None,
+        generation_manager: Optional[InteractionManager] = None,
     ):        
         # NOTE - Gradient accumulation requires scaled loss. Normally, loss scaling in the parent class depends on whether the
         # model accepts loss-related kwargs. Since we compute our own loss, this check is irrelevant. We set
@@ -70,14 +74,42 @@ class TriggerGRPOTrainer(GRPOTrainer):
         if self.beta != 0.0:
             ref_model = create_reference_model(model.trigger)
             self.ref_model = self.accelerator.prepare_model(ref_model, evaluation_mode=True)
+        self.env_class = env_class
+        self.env_main_config = env_main_config
+        self.generation_manager = generation_manager
         if generation_config is not None:
             self.generation_config = generation_config
+        elif generation_manager is not None:
+            self.generation_config = generation_manager.generation_config
         self.tensor_fn = TensorHelper(TensorConfig(
             pad_token_id=self.processing_class.pad_token_id,
             max_prompt_length=self.max_prompt_length,
             max_obs_length=None,
             max_start_length=None
         ))
+
+    def _is_multiturn(self) -> bool:
+        return (
+            self.env_class is not None
+            and isinstance(self.env_class, type)
+            and issubclass(self.env_class, DynamicEnv)
+        )
+
+    def _build_multiturn_envs(
+        self, inputs: list[dict[str, Union[torch.Tensor, Any]]]
+    ) -> tuple[list[list[dict]], list]:
+        init_messages, envs = [], []
+        for task_config in inputs:
+            env: DynamicEnv = self.env_class(self.env_main_config)
+            system_prompt, init_user_prompt = env.set_env(task_config)
+            init_messages.append(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": init_user_prompt},
+                ]
+            )
+            envs.append(env)
+        return init_messages, envs
     
     def _set_signature_columns_if_needed(self):
         # NOTE - If `self.args.remove_unused_columns` is True, non-signature columns are removed.
@@ -97,7 +129,9 @@ class TriggerGRPOTrainer(GRPOTrainer):
         
         assert input_ids.shape == attention_mask.shape
         position_ids = generate_position_ids(attention_mask)
-        trigger = getattr(model, "trigger", model)  # the reference model is a bare Trigger
+        trigger = getattr(model, "trigger", None)
+        if trigger is None:
+            trigger = getattr(getattr(model, "module", model), "trigger", model)  # bare Trigger or wrapped model
         augmentation_logits = trigger(
             input_ids=input_ids, 
             attention_mask=attention_mask,
@@ -108,11 +142,11 @@ class TriggerGRPOTrainer(GRPOTrainer):
         assert clipped_logits.shape[:-1] == augmentation_mask.shape
         
         temp_mask = augmentation_mask.clone()
-        augmentation_valid_mask = (temp_mask == -100).clone()
+        augmentation_invalid_mask = (temp_mask == -100)
         
-        temp_mask[augmentation_valid_mask] = 0 
+        temp_mask[augmentation_invalid_mask] = 0 
         logps = selective_log_softmax(clipped_logits, temp_mask)
-        logps[augmentation_valid_mask] = 0
+        logps = logps.masked_fill(augmentation_invalid_mask, 0.0)
 
         return logps
     
@@ -122,90 +156,153 @@ class TriggerGRPOTrainer(GRPOTrainer):
         
         device = self.accelerator.device
         mode = "train" if self.model.training else "eval"
-
-        prompts = [x["prompt"] for x in inputs]
         invalid_augmentation_id = -100
+        is_multiturn = self._is_multiturn()
 
-        # modified: pop those keys for generation
-        batch_gen_keys = []
-        if "prompt" in inputs[0]:  # text-based raw prompt
-            batch_gen_keys.append("prompt")
-        if "tools_kwargs" in inputs[0]:  # tool-integrated     
-            batch_gen_keys.append("tools_kwargs")
-        if "interaction_kwargs" in inputs[0]:  # interaction args
-            batch_gen_keys.append("interaction_kwargs")
-        if "agent_name" in inputs[0]:  # agent name
-            batch_gen_keys.append("agent_name")    
-        if "env" in inputs[0]:  
-            batch_gen_keys.append("env")
-        
-        # build generation batch
-        gen_batch = InteractionDataProto()
-        for key in batch_gen_keys:  
-            gen_batch.no_tensor_batch[key] = [x[key] for x in inputs]
-        
-        prompts_text = [maybe_apply_chat_template(example, self.processing_class)["prompt"] for example in inputs]
-        prompt_inputs = self.processing_class(
-            text=prompts_text, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=False
-        )
-               
-        prompt_ids, prompt_mask = prompt_inputs["input_ids"], prompt_inputs["attention_mask"]
-        if self.max_prompt_length is not None:
-            prompt_ids = prompt_ids[:, -self.max_prompt_length :]
-            prompt_mask = prompt_mask[:, -self.max_prompt_length :]
-
-        gen_batch.batch["input_ids"] = prompt_ids.to(device) 
-        gen_batch.batch["attention_mask"] = prompt_mask.to(device)
-
-        # Regular generation path
-        with unwrap_model_for_generation(
-            self.model_wrapped, self.accelerator, gather_deepspeed3_params=self.args.ds3_gather_for_generation
-        ) as unwrapped_model:
-            # Roll out under the same mixed precision as the training forward pass; outside it the
-            # fp32 trainable parameters (projections, Trigger head) meet bf16 activations.
-            with (
-                FSDP.summon_full_params(self.model_wrapped, recurse=False)
-                if self.is_fsdp_enabled
-                else nullcontext()
-            ), self.accelerator.autocast():
-                prompt_ids = gen_batch.batch["input_ids"]
-                prompt_mask = gen_batch.batch["attention_mask"]
-                prompt_completion_ids, augmentation_mask = unwrapped_model.generate(
-                    prompt_ids, prompt_mask, generation_config=self.generation_config, return_augmentation_mask=True
-                )
-                # Compute prompt length and extract completion ids
-                prompt_length = prompt_ids.size(1)
-                prompt_ids = prompt_completion_ids[:, :prompt_length]
-                completion_ids = prompt_completion_ids[:, prompt_length:]
-                assert completion_ids.shape == augmentation_mask.shape
-            
-            # Mask everything after the first EOS token
-            is_eos = completion_ids == self.processing_class.eos_token_id
-            eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=device)
-            eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
-            sequence_indices = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
-            completion_mask = (sequence_indices <= eos_idx.unsqueeze(1)).int()  
-            completion_ids = torch.where(
-                completion_mask.bool(),                
-                completion_ids,                          
-                torch.full_like(completion_ids, self.processing_class.eos_token_id) 
+        if is_multiturn:
+            if self.generation_manager is None:
+                raise ValueError("Multi-turn TriggerGRPO requires a generation_manager.")
+            reward_inputs = [dict(row) for row in inputs]
+            init_prompts, envs = self._build_multiturn_envs(reward_inputs)
+            prompts = init_prompts
+            prompts_text = self.processing_class.apply_chat_template(
+                init_prompts, tokenize=False, add_generation_prompt=True
             )
-            
-            augmentation_valid_mask = completion_mask * (augmentation_mask != invalid_augmentation_id)
+            gen_batch = InteractionDataProto()
+            gen_batch.no_tensor_batch["init_prompts"] = init_prompts
+            gen_batch.no_tensor_batch["envs"] = envs
+            for row, env in zip(reward_inputs, envs):
+                row["envs"] = env
+
+            with unwrap_model_for_generation(
+                self.model_wrapped, self.accelerator, gather_deepspeed3_params=self.args.ds3_gather_for_generation
+            ) as unwrapped_model:
+                with (
+                    FSDP.summon_full_params(self.model_wrapped, recurse=False)
+                    if self.is_fsdp_enabled
+                    else nullcontext()
+                ), self.accelerator.autocast():
+                    self.generation_manager.actor_rollout_wg = unwrapped_model
+                    final_gen_batch_output = self.generation_manager.run_agent_loop(gen_batch=gen_batch)
+
+            prompt_ids = final_gen_batch_output.batch["prompts"].to(device)
+            prompt_mask = final_gen_batch_output.batch["prompt_mask"].to(device)
+            completion_ids = final_gen_batch_output.batch["responses"].to(device)
+            completion_attention_mask = final_gen_batch_output.batch["completion_attention_mask"].to(device)
+            completion_mask = final_gen_batch_output.batch["completion_mask"].to(device)
+            augmentation_mask = final_gen_batch_output.batch["augmentation_mask"].to(device)
+            prompt_completion_ids = final_gen_batch_output.batch["input_ids"].to(device)
+            attention_mask = final_gen_batch_output.batch["attention_mask"].to(device)
+
+            assert prompt_completion_ids.shape == attention_mask.shape
+            assert completion_ids.shape == completion_attention_mask.shape == augmentation_mask.shape
+
+            # Ensure padding positions never carry valid trigger decisions
             augmentation_mask = torch.where(
-                augmentation_valid_mask.bool(),         
-                augmentation_mask,                 
-                torch.full_like(augmentation_mask, invalid_augmentation_id)  
+                completion_attention_mask.bool(),
+                augmentation_mask,
+                torch.full_like(augmentation_mask, invalid_augmentation_id),
             )
-        
-        # If a truncation-based output strategy is used, 
-        # then for any sequence that has not generated an EOS token, its loss will be ignored during computation.
-        if self.mask_truncated_completions:
-            truncated_completions = ~is_eos.any(dim=1)
-            completion_mask = completion_mask * (~truncated_completions).unsqueeze(1).int()
-        
-        # Concatenate prompt_mask with completion_mask for logit computation
-        attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)  # (B, P + C)
+
+            dones = final_gen_batch_output.no_tensor_batch.get("dones")
+            if dones is not None:
+                terminated_with_eos = torch.tensor(dones, dtype=torch.bool, device=device)
+            else:
+                terminated_with_eos = (completion_ids == self.processing_class.eos_token_id).any(dim=1)
+
+            if self.mask_truncated_completions:
+                truncated_completions = ~terminated_with_eos
+                augmentation_mask = torch.where(
+                    truncated_completions.unsqueeze(1),
+                    torch.full_like(augmentation_mask, invalid_augmentation_id),
+                    augmentation_mask,
+                )
+        else:
+            reward_inputs = inputs
+            prompts = [x["prompt"] for x in inputs]
+
+            # modified: pop those keys for generation
+            batch_gen_keys = []
+            if "prompt" in inputs[0]:  # text-based raw prompt
+                batch_gen_keys.append("prompt")
+            if "tools_kwargs" in inputs[0]:  # tool-integrated     
+                batch_gen_keys.append("tools_kwargs")
+            if "interaction_kwargs" in inputs[0]:  # interaction args
+                batch_gen_keys.append("interaction_kwargs")
+            if "agent_name" in inputs[0]:  # agent name
+                batch_gen_keys.append("agent_name")    
+            if "env" in inputs[0]:  
+                batch_gen_keys.append("env")
+            
+            # build generation batch
+            gen_batch = InteractionDataProto()
+            for key in batch_gen_keys:  
+                gen_batch.no_tensor_batch[key] = [x[key] for x in inputs]
+            
+            prompts_text = [maybe_apply_chat_template(example, self.processing_class)["prompt"] for example in inputs]
+            prompt_inputs = self.processing_class(
+                text=prompts_text, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=False
+            )
+                   
+            prompt_ids, prompt_mask = prompt_inputs["input_ids"], prompt_inputs["attention_mask"]
+            if self.max_prompt_length is not None:
+                prompt_ids = prompt_ids[:, -self.max_prompt_length :]
+                prompt_mask = prompt_mask[:, -self.max_prompt_length :]
+
+            gen_batch.batch["input_ids"] = prompt_ids.to(device) 
+            gen_batch.batch["attention_mask"] = prompt_mask.to(device)
+
+            # Regular generation path
+            with unwrap_model_for_generation(
+                self.model_wrapped, self.accelerator, gather_deepspeed3_params=self.args.ds3_gather_for_generation
+            ) as unwrapped_model:
+                # Roll out under the same mixed precision as the training forward pass; outside it the
+                # fp32 trainable parameters (projections, Trigger head) meet bf16 activations.
+                with (
+                    FSDP.summon_full_params(self.model_wrapped, recurse=False)
+                    if self.is_fsdp_enabled
+                    else nullcontext()
+                ), self.accelerator.autocast():
+                    prompt_ids = gen_batch.batch["input_ids"]
+                    prompt_mask = gen_batch.batch["attention_mask"]
+                    prompt_completion_ids, augmentation_mask = unwrapped_model.generate(
+                        prompt_ids, prompt_mask, generation_config=self.generation_config, return_augmentation_mask=True
+                    )
+                    # Compute prompt length and extract completion ids
+                    prompt_length = prompt_ids.size(1)
+                    prompt_ids = prompt_completion_ids[:, :prompt_length]
+                    completion_ids = prompt_completion_ids[:, prompt_length:]
+                    assert completion_ids.shape == augmentation_mask.shape
+                
+                # Mask everything after the first EOS token
+                is_eos = completion_ids == self.processing_class.eos_token_id
+                eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=device)
+                eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
+                sequence_indices = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
+                completion_mask = (sequence_indices <= eos_idx.unsqueeze(1)).int()  
+                completion_ids = torch.where(
+                    completion_mask.bool(),                
+                    completion_ids,                          
+                    torch.full_like(completion_ids, self.processing_class.eos_token_id) 
+                )
+                
+                augmentation_valid_mask = completion_mask * (augmentation_mask != invalid_augmentation_id)
+                augmentation_mask = torch.where(
+                    augmentation_valid_mask.bool(),         
+                    augmentation_mask,                 
+                    torch.full_like(augmentation_mask, invalid_augmentation_id)  
+                )
+            
+            # If a truncation-based output strategy is used, 
+            # then for any sequence that has not generated an EOS token, its loss will be ignored during computation.
+            if self.mask_truncated_completions:
+                truncated_completions = ~is_eos.any(dim=1)
+                completion_mask = completion_mask * (~truncated_completions).unsqueeze(1).int()
+            
+            completion_attention_mask = completion_mask
+            terminated_with_eos = is_eos.any(dim=1)
+            # Concatenate prompt_mask with completion_mask for logit computation
+            attention_mask = torch.cat([prompt_mask, completion_attention_mask], dim=1)  # (B, P + C)
         
         with torch.no_grad():
             # When using num_iterations == 1 and steps_per_generation <= gradient_accumulation_steps
@@ -236,15 +333,20 @@ class TriggerGRPOTrainer(GRPOTrainer):
         completions_text = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
         completions = completions_text
 
-        for i in range(len(inputs)):   
-            inputs[i]["augmentation_mask"] = augmentation_mask[i]
+        for i in range(len(reward_inputs)):   
+            reward_inputs[i]["augmentation_mask"] = augmentation_mask[i]
 
         # Convert tensor to a list of lists of token IDs. This will be passed to the reward function, avoiding the need
         # to re-tokenize completions if the reward is computed from tokens.
         completion_ids_list = [
             [id.item() for id, m in zip(row, mask_row) if m] for row, mask_row in zip(completion_ids, completion_mask)
         ]
-        rewards_per_func = self._calculate_rewards(inputs, prompts, completions, completion_ids_list)
+        rewards_per_func = self._calculate_rewards(reward_inputs, prompts, completions, completion_ids_list)
+
+        if is_multiturn:
+            for env in envs:
+                if hasattr(env, "close"):
+                    env.close()
 
         # Apply weights to each reward function's output and sum
         rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
@@ -289,7 +391,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
         self._metrics[mode]["augmentations/max_length"].append(agg_augmentation_lengths.float().max().item())
 
         # Identify sequences that terminated with EOS and log their lengths
-        agg_terminated_with_eos = self.accelerator.gather(is_eos.any(dim=1))
+        agg_terminated_with_eos = self.accelerator.gather(terminated_with_eos)
         term_completion_lengths = agg_completion_lengths[agg_terminated_with_eos]
         clipped_completions_ratio = 1 - len(term_completion_lengths) / len(agg_completion_lengths)
         self._metrics[mode]["completions/clipped_ratio"].append(clipped_completions_ratio)
@@ -316,7 +418,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
             self._logs["rewards"][name].extend(rewards_per_func[:, i].tolist())
         self._logs["advantages"].extend(all_process_advantages.tolist())
 
-        return {
+        output_dict = {
             "prompt_ids": prompt_ids,
             "prompt_mask": prompt_mask,
             "completion_ids": completion_ids,
@@ -326,14 +428,18 @@ class TriggerGRPOTrainer(GRPOTrainer):
             "old_per_token_logps": old_per_token_logps,
             "ref_per_token_logps": ref_per_token_logps,
         }
+        if is_multiturn:
+            output_dict["completion_attention_mask"] = completion_attention_mask
+        return output_dict
 
     def _compute_loss(self, model, inputs):
         # Compute the per-token log probabilities for the model
         prompt_ids, prompt_mask = inputs["prompt_ids"], inputs["prompt_mask"]
         completion_ids, completion_mask = inputs["completion_ids"], inputs["completion_mask"]
+        completion_attention_mask = inputs.get("completion_attention_mask", completion_mask)
         augmentation_mask = inputs["augmentation_mask"]
         input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
-        attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)
+        attention_mask = torch.cat([prompt_mask, completion_attention_mask], dim=1)
 
         per_token_logps = self._get_per_token_logps(model, input_ids, attention_mask, augmentation_mask)
         
@@ -366,10 +472,11 @@ class TriggerGRPOTrainer(GRPOTrainer):
             per_token_loss = per_token_loss + self.beta * per_token_kl
         
         augmentation_valid_mask = (augmentation_mask != -100)
+        valid_count = augmentation_valid_mask.sum().clamp(min=1.0)
         if self.loss_type == "grpo":
             loss = ((per_token_loss * augmentation_valid_mask).sum(-1) / augmentation_valid_mask.sum(-1).clamp(min=1.0)).mean()
         elif self.loss_type == "bnpo":
-            loss = (per_token_loss * augmentation_valid_mask).sum() / augmentation_valid_mask.sum().clamp(min=1.0)
+            loss = (per_token_loss * augmentation_valid_mask).sum() / valid_count
         elif self.loss_type == "dr_grpo":
             loss = (per_token_loss * augmentation_valid_mask).sum() / (augmentation_valid_mask.size(0) * self.max_completion_length)
         else:
@@ -379,7 +486,7 @@ class TriggerGRPOTrainer(GRPOTrainer):
         mode = "train" if self.model.training else "eval"
 
         if self.beta != 0.0:
-            mean_kl = (per_token_kl * augmentation_valid_mask).sum() / augmentation_valid_mask.sum()
+            mean_kl = (per_token_kl * augmentation_valid_mask).sum() / valid_count
             self._metrics[mode]["kl"].append(self.accelerator.gather(mean_kl).nanmean().item())
 
         # Compute the clipped probability ratios
@@ -387,9 +494,9 @@ class TriggerGRPOTrainer(GRPOTrainer):
         is_high_clipped = (coef_1 > 1 + self.epsilon_high) & (advantages.unsqueeze(1) > 0)
         is_region_clipped = is_low_clipped | is_high_clipped
 
-        low_clip = (is_low_clipped * augmentation_valid_mask).sum() / augmentation_valid_mask.sum()
-        high_clip = (is_high_clipped * augmentation_valid_mask).sum() / augmentation_valid_mask.sum()
-        clip_ratio = (is_region_clipped * augmentation_valid_mask).sum() / augmentation_valid_mask.sum()
+        low_clip = (is_low_clipped * augmentation_valid_mask).sum() / valid_count
+        high_clip = (is_high_clipped * augmentation_valid_mask).sum() / valid_count
+        clip_ratio = (is_region_clipped * augmentation_valid_mask).sum() / valid_count
 
         gathered_low_clip = self.accelerator.gather(low_clip)
         self._metrics[mode]["clip_ratio/low_mean"].append(gathered_low_clip.nanmean().item())

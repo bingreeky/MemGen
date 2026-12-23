@@ -10,8 +10,10 @@ debug_log*.txt
 
 # Python
 __pycache__/
+*.pyc
 *.py[cod]
 *$py.class
+.pytest_cache/
 *.so
 .Python
 build/

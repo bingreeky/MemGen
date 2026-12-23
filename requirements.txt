@@ -11,3 +11,4 @@ transformers==4.55.4
 trl==0.21.0
 wandb==0.23.0
 wikipedia==1.4.0
+pytest

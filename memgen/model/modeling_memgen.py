@@ -45,11 +45,20 @@ class RowsFinished(StoppingCriteria):
 
 class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin):
     config_class = MemGenConfig
+    supports_gradient_checkpointing = True
     # forward() returns its own mean loss and ignores num_items_in_batch, so the Trainer must
     # normalise gradient accumulation itself instead of assuming the model already did.
     accepts_loss_kwargs = False
     INSTRUCTION_STATE = 0
     CONVERSATION_STATE = 1
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+        kw = {"use_reentrant": False}
+        if gradient_checkpointing_kwargs:
+            kw.update(gradient_checkpointing_kwargs)
+        self.reasoner.gradient_checkpointing_enable(gradient_checkpointing_kwargs=kw)
+        self.weaver.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=kw)
+        self.reasoner.config.use_cache = False
 
     def __init__(
         self, 
@@ -348,8 +357,11 @@ class MemGenModel(PreTrainedModel, MemGenLoraSwitchMixin, MemGenGenerationMixin)
         labels = self._postprocess_assistant_labels(input_ids, labels, tokenizer)
        
         # Use only the first data sample of each dataset to determine the model state
-        if self.state is None:  
-            self.state = MemGenModel.CONVERSATION_STATE if self._is_conversation(input_ids, tokenizer) else MemGenModel.INSTRUCTION_STATE
+        if self.state is None:
+            if os.environ.get("MEMGEN_FORCE_INSTRUCTION", "").lower() in ("1", "true", "yes"):
+                self.state = MemGenModel.INSTRUCTION_STATE
+            else:
+                self.state = MemGenModel.CONVERSATION_STATE if self._is_conversation(input_ids, tokenizer) else MemGenModel.INSTRUCTION_STATE
 
         if self.state == MemGenModel.INSTRUCTION_STATE:
             forward_func = self._instructional_forward

@@ -22,7 +22,7 @@ Unlike traditional approaches, MemGen generates latent memory tokens directly wi
 
 #### Q2: Where is the multi-turn GRPO code (e.g., for AlfWorld and TriviaQA)?
 
-**A:** TriviaQA multi-turn Weaver GRPO training and evaluation are available for the SmolLM3-3B Reasoner with either a Qwen2.5-1.5B-Instruct or SmolLM3-3B Weaver. See the scripts and checkpoints in the Quick Evaluation table below. Additional multi-turn environments, including AlfWorld, are planned for a future release.
+**A:** Multi-turn Weaver GRPO and Trigger GRPO training and evaluation are supported (see `scripts/train/multiturn_trigger_grpo_triviaqa.sh` and the scripts/checkpoints in the Quick Evaluation table below). Multi-turn environments including TriviaQA, PopQA, ALFWorld, and ScienceWorld are included under `data/` and `configs/latent_memory/`.
 
 
 #### Q3: What improvements are included in the latest MemGen codebase?
@@ -52,7 +52,7 @@ Please follow the instructions in the [Search-R1](https://github.com/PeterGriffi
 
 ## 🤗 Quick Evaluation
 
-Below are several MemGen models based on Qwen2.5-1.5B-Instruct and SmolLM3-3B across multiple datasets. We are currently in the process of carefully validating additional checkpoints to ensure they are fully reproducible and can be released in a clean, one-click setup. We appreciate your patience as we complete this verification process.
+Below are MemGen models across multiple backbones and datasets.
 
 | model | dataset | mode | link | eval_script | train_script |
 |-------|---------|------|------|-------------|--------------|
@@ -67,6 +67,15 @@ Below are several MemGen models based on Qwen2.5-1.5B-Instruct and SmolLM3-3B ac
 | SmolLM3-3B (Weaver: Qwen2.5-1.5B-Instruct) | TriviaQA | weaver-grpo | [huggingface link](https://huggingface.co/KANABOON1/MemGen/tree/main/SmolLM3-3B/triviaqa/weaver-qwen2.5-1.5b/weaver-grpo) | `scripts/eval/smollm_triviaqa_qwen_weaver_grpo.sh` | `scripts/train/smollm_triviaqa_qwen_weaver_grpo.sh` |
 | SmolLM3-3B (Weaver: SmolLM3-3B) | TriviaQA | weaver-sft | [huggingface link](https://huggingface.co/KANABOON1/MemGen/tree/main/SmolLM3-3B/triviaqa/weaver-smollm3-3b/weaver-sft) | `scripts/eval/smollm_triviaqa_smollm_weaver_sft.sh` | `scripts/train/smollm_triviaqa_smollm_weaver_sft.sh` |
 | SmolLM3-3B (Weaver: SmolLM3-3B) | TriviaQA | weaver-grpo | [huggingface link](https://huggingface.co/KANABOON1/MemGen/tree/main/SmolLM3-3B/triviaqa/weaver-smollm3-3b/weaver-grpo) | `scripts/eval/smollm_triviaqa_smollm_weaver_grpo.sh` | `scripts/train/smollm_triviaqa_smollm_weaver_grpo.sh` |
+| Qwen3-8B | GPQA | weaver-sft | [huggingface link](https://huggingface.co/greeky/ckpt_resume_p_n/tree/main/ckpts/qwen3_8b_gpqa) | `scripts/eval/qwen3_8b_gpqa_eval.sh` | `scripts/train/qwen3_8b_gpqa_weaver_sft.sh` |
+| Qwen3-8B | KodCode | weaver-sft | [huggingface link](https://huggingface.co/greeky/ckpt_resume_p_n/tree/main/ckpts/qwen3_8b_kodcode) | `scripts/eval/qwen3_8b_kodcode_eval.sh` | `scripts/train/qwen3_8b_kodcode_weaver_sft.sh` |
+| Qwen3-8B | GSM8K | weaver-sft | [huggingface link](https://huggingface.co/greeky/ckpt_resume_p_n/tree/main/ckpts/qwen3_8b_gsm8k) | `scripts/eval/qwen3_8b_gsm8k_eval.sh` | `scripts/train/qwen3_8b_gsm8k_weaver_sft.sh` |
+| Qwen3-8B | TriviaQA | weaver-sft | [huggingface link](https://huggingface.co/greeky/ckpt_resume_p_n/tree/main/ckpts/qwen3_8b_triviaqa) | `scripts/eval/qwen3_8b_triviaqa_eval.sh` | `scripts/train/qwen3_8b_triviaqa_weaver_sft.sh` |
+| Qwen3-8B | TriviaQA | weaver-grpo | [huggingface link](https://huggingface.co/greeky/ckpt_resume_p_n/tree/main/ckpts/qwen3_8b_triviaqa_grpo) | `scripts/eval/qwen3_8b_triviaqa_grpo_eval.sh` | `scripts/train/qwen3_8b_triviaqa_weaver_sft.sh` |
+| Qwen2.5-1.5B-Instruct | ALFWorld | weaver-sft | [huggingface link](https://huggingface.co/greeky/ckpt_resume_p_n/tree/main/ckpts/qwen25_15b_alfworld) | `scripts/eval/qwen25_15b_alfworld_eval.sh` | `scripts/train/qwen25_15b_alfworld_weaver_sft.sh` |
+| SmolLM3-3B | ALFWorld | weaver-sft | [huggingface link](https://huggingface.co/greeky/ckpt_resume_p_n/tree/main/ckpts/smollm3_3b_alfworld) | `scripts/eval/smollm3_3b_alfworld_eval.sh` | `scripts/train/smollm3_3b_alfworld_weaver_sft.sh` |
+| Qwen2.5-1.5B-Instruct | ScienceWorld | weaver-sft | [huggingface link](https://huggingface.co/greeky/ckpt_resume_p_n/tree/main/ckpts/qwen25_15b_sciworld) | `scripts/eval/qwen25_15b_sciworld_eval.sh` | `scripts/train/qwen25_15b_sciworld_weaver_sft.sh` |
+| SmolLM3-3B | ScienceWorld | weaver-sft | [huggingface link](https://huggingface.co/greeky/ckpt_resume_p_n/tree/main/ckpts/smollm3_3b_sciworld) | `scripts/eval/smollm3_3b_sciworld_eval.sh` | `scripts/train/smollm3_3b_sciworld_weaver_sft.sh` |
 
 
 If you prefer to evaluate the vanilla model instead of MemGen, simply modify `memgen/model/modeling_memgen.py` by replacing the active `generate` function with the commented-out alternative `generate` implementation directly above it, and then run the standard evaluation script.
@@ -75,7 +84,7 @@ If you prefer to evaluate the vanilla model instead of MemGen, simply modify `me
 ## ▶️ How to Run
 MemGen consists of **two modules**: *Weaver* and *Trigger*. We follow a two-stage training approach, training each module separately.
 
-If you would like to reproduce results for a specific dataset + model, please refer to the table above. If the corresponding checkpoint is not yet available, we kindly ask for your patience as we are actively preparing more comprehensive releases.
+If you would like to reproduce results for a specific dataset + model, please refer to the table above.
 
 ### Weaver Model
 - **Train the Weaver model** (SFT or GRPO)

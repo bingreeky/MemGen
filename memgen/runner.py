@@ -1,8 +1,10 @@
+import json
+import logging
 import os
 import random
 
 from accelerate import Accelerator
-from datasets import Dataset
+from datasets import Dataset, DatasetDict, load_dataset, load_from_disk
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -30,6 +32,34 @@ from memgen.utils import (
     log_trainable_params,
     gather_objects
 )
+
+
+def _load_local_dataset(path: str) -> Dataset:
+    """Load a Hugging Face Dataset from a local JSON, JSONL, Parquet, or disk directory."""
+    if os.path.isdir(path):
+        ds = load_from_disk(path)
+        if isinstance(ds, DatasetDict):
+            for split_name in ("train", "test", "validation", "valid"):
+                if split_name in ds:
+                    return ds[split_name]
+            return next(iter(ds.values()))
+        return ds
+    lower = path.lower()
+    if lower.endswith(".parquet"):
+        return load_dataset("parquet", data_files=path)["train"]
+    if lower.endswith(".jsonl"):
+        return load_dataset("json", data_files=path)["train"]
+    if lower.endswith(".json"):
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, list):
+            return Dataset.from_list(data)
+        if isinstance(data, dict):
+            for key in ("data", "examples", "tasks", "train"):
+                if isinstance(data.get(key), list):
+                    return Dataset.from_list(data[key])
+        return load_dataset("json", data_files=path)["train"]
+    return load_dataset("json", data_files=path)["train"]
 
 
 class MemGenRunner:
@@ -60,6 +90,8 @@ class MemGenRunner:
         self.weaver_train_dataset, self.trigger_train_dataset = self._parse_train_dataset(self.dataset_dict["train"])
         self.weaver_valid_dataset, self.trigger_valid_dataset = self._parse_valid_dataset(self.dataset_dict["valid"])
         self.test_dataset = self.dataset_dict["test"]
+
+        self._apply_env_dataset_overrides()
         
         self.weaver_train_dataset = self._filter_dataset(self.weaver_train_dataset)
         self.trigger_train_dataset = self._filter_dataset(self.trigger_train_dataset)
@@ -78,6 +110,63 @@ class MemGenRunner:
             self.processing_class, self.model, self.interaction_config
         )
     
+    def _apply_env_dataset_overrides(self):
+        """Apply optional environment-variable overrides for local SFT and eval datasets."""
+        dataset_name = self.config.get("dataset", {}).get("name")
+
+        sft_train_path = os.environ.get("MEMGEN_SFT_TRAIN")
+        if (
+            sft_train_path
+            and self.train_weaver
+            and self.train_weaver_method == "sft"
+            and dataset_name not in ("alfworld", "sciworld", "popqa")
+        ):
+            sft_ds = _load_local_dataset(sft_train_path)
+            sft_valid_path = os.environ.get("MEMGEN_SFT_VALID")
+            if sft_valid_path:
+                self.weaver_train_dataset = sft_ds
+                self.weaver_valid_dataset = _load_local_dataset(sft_valid_path)
+            elif len(sft_ds) >= 2:
+                val_size = max(1, min(len(sft_ds) - 1, int(len(sft_ds) * 0.1)))
+                split = sft_ds.train_test_split(test_size=val_size, shuffle=True, seed=42)
+                self.weaver_train_dataset = split["train"]
+                self.weaver_valid_dataset = split["test"]
+            else:
+                self.weaver_train_dataset = sft_ds
+                self.weaver_valid_dataset = sft_ds
+
+        sft_cols_env = os.environ.get("MEMGEN_SFT_COLS")
+        if sft_cols_env and self.train_weaver and self.train_weaver_method == "sft":
+            cols = [c.strip() for c in sft_cols_env.split(",") if c.strip()]
+            if cols:
+                self.weaver_train_dataset = self.weaver_train_dataset.select_columns(cols)
+                self.weaver_valid_dataset = self.weaver_valid_dataset.select_columns(cols)
+
+        test_file = os.environ.get("MEMGEN_TEST_FILE")
+        if test_file:
+            self.test_dataset = _load_local_dataset(test_file)
+
+        test_shard = os.environ.get("MEMGEN_TEST_SHARD")
+        if test_shard:
+            parts = test_shard.split("/")
+            if len(parts) != 2:
+                raise ValueError(f"Invalid MEMGEN_TEST_SHARD={test_shard!r}; expected 'i/n'.")
+            shard_idx, num_shards = int(parts[0]), int(parts[1])
+            if num_shards <= 0 or not (0 <= shard_idx < num_shards):
+                raise ValueError(
+                    f"Invalid MEMGEN_TEST_SHARD={test_shard!r}; expected 'i/n' with 0 <= i < n."
+                )
+            self.test_dataset = self.test_dataset.select(
+                range(shard_idx, len(self.test_dataset), num_shards)
+            )
+
+        test_limit = os.environ.get("MEMGEN_TEST_LIMIT")
+        if test_limit:
+            limit = int(test_limit)
+            if limit < 0:
+                raise ValueError(f"Invalid MEMGEN_TEST_LIMIT={test_limit!r}; expected non-negative integer.")
+            self.test_dataset = self.test_dataset.select(range(min(limit, len(self.test_dataset))))
+
     def _parse_train_dataset(self, train_dataset: Dataset) -> tuple[Dataset, Dataset]:
         # use half size of the datatset to train the trigger
         trigger_trainset_size = min(len(train_dataset) // 3, len(train_dataset))
@@ -92,7 +181,7 @@ class MemGenRunner:
 
     def _filter_dataset(self, dataset: Dataset) -> Dataset:
         tokenizer = self.processing_class
-        is_triviaqa = self.config.get("dataset", {}).get("name") == "triviaqa"
+        is_search_qa = self.config.get("dataset", {}).get("name") in ("triviaqa", "popqa")
 
         # Determine max length based on training mode
         max_len = 1024
@@ -111,11 +200,14 @@ class MemGenRunner:
                 messages = sample["prompt"]
                 # Dataset fingerprints serialize this closure. Capture only
                 # tokenizer/scalars, never self (which owns the full model).
-                if isinstance(messages, str) and is_triviaqa:
-                    from data.triviaqa.builder import TRIVIAQA_SYSTEM_PROMPT
-                    messages = [{"role": "system", "content": TRIVIAQA_SYSTEM_PROMPT},
-                                {"role": "user", "content": messages}]
-                    prompt = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+                if isinstance(messages, str):
+                    if is_search_qa:
+                        from data.triviaqa.builder import TRIVIAQA_SYSTEM_PROMPT
+                        messages = [{"role": "system", "content": TRIVIAQA_SYSTEM_PROMPT},
+                                    {"role": "user", "content": messages}]
+                        prompt = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+                    else:
+                        prompt = tokenizer.encode(messages, add_special_tokens=False)
                 else:
                     prompt = tokenizer.apply_chat_template(messages, tokenize=True)
                 return len(prompt) < max_len
@@ -207,6 +299,12 @@ class MemGenRunner:
             self.trigger_grpo_training_args.do_eval = False
             self.trigger_grpo_training_args.eval_strategy = 'no'
 
+            if self.env_cls.ENV_CARD == "DYNAMIC":
+                from memgen.trainer.multiturn_trigger_runtime import MultiTurnTriggerInteractionManager
+                self.generation_manager = MultiTurnTriggerInteractionManager(
+                    self.processing_class, self.model, self.interaction_config
+                )
+
             self.generation_manager.generation_config.trigger_do_sample = True
             self.generation_manager.generation_config.weaver_do_sample = False
             self.generation_manager.generation_config.temperature = self.trigger_grpo_training_args.temperature
@@ -220,6 +318,9 @@ class MemGenRunner:
                 reward_funcs=[self.env_cls.compute_reward],
                 args=self.trigger_grpo_training_args,
                 generation_config=self.generation_manager.generation_config,
+                env_class=self.env_cls,
+                env_main_config=self.config.get("dataset"),
+                generation_manager=self.generation_manager,
             )
         else:
             raise ValueError("Unsupported trigger training method.")
@@ -417,6 +518,8 @@ class MemGenRunner:
             for env in input_data_proto.no_tensor_batch["envs"]:
                 reward = env.feedback()
                 rewards.append(reward)
+                if hasattr(env, "close"):
+                    env.close()
 
             all_contexts = gather_objects(inter_context)
             all_rewards = gather_objects(rewards)

@@ -1,0 +1,181 @@
+model:
+  # base llm
+  model_name: Qwen/Qwen2.5-1.5B-Instruct
+  load_model_path: null
+  attn_implementation: flash_attention_2  # or sdpa / eager
+  fast_sft: False
+
+  # max prompt/inference augmentation num
+  max_prompt_aug_num: 8
+  max_inference_aug_num: 1
+
+  # weaver configs
+  weaver:
+    model_name: Qwen/Qwen2.5-1.5B-Instruct
+    prompt_latents_len: 8
+    inference_latents_len: 8
+
+    lora_config:
+      r: 16
+      lora_alpha: 32
+      target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+      lora_dropout: 0.1
+      bias: "none"
+      task_type: "CAUSAL_LM"
+
+  # trigger configs
+  trigger:
+    model_name: Qwen/Qwen2.5-1.5B-Instruct
+    active: False
+
+    lora_config:
+      r: 16
+      lora_alpha: 32
+      target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+      lora_dropout: 0.1
+      bias: "none"
+      task_type: "CAUSAL_LM"
+
+dataset:
+  name: sciworld
+  mode: sft
+  max_steps: 30
+  fewshot: 0
+  server_path: null
+  sft:
+    valid_ratio: 0.1
+    train_path: null
+    valid_path: null
+    tasks_path: null
+  grpo:
+    valid_ratio: 0.1
+    tasks_path: null
+    train_tasks_path: null
+    valid_tasks_path: null
+
+# training/evaluation configs
+run:
+
+  seed: 42
+
+  # route
+  mode: train
+  train_weaver: True
+  train_weaver_method: sft    # sft or grpo
+  train_trigger: False
+  train_trigger_method: grpo  # grpo only
+
+  # processor training configs
+  weaver:
+
+    # sft configs
+    sft:
+      num_train_epochs: 2
+      per_device_train_batch_size: 2
+      per_device_eval_batch_size: 2
+      gradient_accumulation_steps: 2
+
+      # optimizer configs
+      optim: adamw_torch
+      lr_scheduler_type: cosine
+      warmup_ratio: 0.1
+      learning_rate: 1e-5
+
+      # duration
+      logging_strategy: steps
+      logging_steps: 1
+      eval_strategy: epoch
+      eval_steps: 100
+      save_strategy: epoch
+      save_steps: 100
+
+      assistant_only_loss: True
+      max_length: 4096
+      remove_unused_columns: False
+      load_best_model_at_end: True
+      bf16: True
+      report_to:
+        - tensorboard
+
+    # grpo configs
+    grpo:
+      num_train_epochs: 1
+      per_device_train_batch_size: 4
+      per_device_eval_batch_size: 4
+      num_generations: 4
+      num_iterations: 1
+      gradient_accumulation_steps: 1
+      beta: 0.0
+      loss_type: grpo
+
+      max_prompt_length: 4096
+      max_completion_length: 128
+      temperature: 1.0
+
+      # optimizer configs
+      optim: adamw_torch
+      lr_scheduler_type: cosine
+      warmup_ratio: 0.1
+      learning_rate: 1e-5
+
+      # duration
+      logging_strategy: steps
+      logging_steps: 1
+      eval_strategy: epoch
+      eval_steps: 100
+      save_strategy: epoch
+      save_steps: 100
+
+      remove_unused_columns: False
+      load_best_model_at_end: True
+      bf16: True
+      report_to:
+        - tensorboard
+
+  # trigger training configs
+  trigger:
+
+    grpo:
+      num_train_epochs: 1
+      per_device_train_batch_size: 4
+      per_device_eval_batch_size: 4
+      num_generations: 4
+      num_iterations: 1
+      gradient_accumulation_steps: 1
+      beta: 0.0
+      loss_type: bnpo
+
+      max_prompt_length: 4096
+      max_completion_length: 128
+      temperature: 1.0
+
+      # optimizer configs
+      optim: adamw_torch
+      learning_rate: 1e-5
+      lr_scheduler_type: cosine
+      warmup_ratio: 0.1
+
+      # duration
+      logging_strategy: steps
+      logging_steps: 1
+      eval_strategy: epoch
+      eval_steps: 100
+      save_strategy: epoch
+      save_steps: 100
+
+      remove_unused_columns: False
+      load_best_model_at_end: True
+      bf16: True
+      report_to:
+        - tensorboard
+
+  interaction:
+    max_turns: 30
+    max_start_length: 2048
+    max_prompt_length: 4096
+    max_response_length: 128
+    max_obs_length: 512
+    temperature: 0.0
+    batch_size: 4
+    weaver_do_sample: False
+    trigger_do_sample: False
