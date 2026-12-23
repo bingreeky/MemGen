@@ -15,6 +15,8 @@ Unlike traditional approaches, MemGen generates latent memory tokens directly wi
 
 ## ❓ FAQ
 
+Based on helpful discussions and feedback from the community in GitHub Issues (thank you all for the valuable input!), we summarize common reproduction pitfalls and recommended settings below to help you get started smoothly.
+
 #### Q1: Why does the code encounter issues when running on multiple GPUs?
 
 **A:** DDP is supported, but FSDP is not currently supported. Thank you for your understanding.
@@ -22,7 +24,7 @@ Unlike traditional approaches, MemGen generates latent memory tokens directly wi
 
 #### Q2: Where is the multi-turn GRPO code (e.g., for AlfWorld and TriviaQA)?
 
-**A:** Multi-turn Weaver GRPO and Trigger GRPO training and evaluation are supported (see `scripts/train/multiturn_trigger_grpo_triviaqa.sh` and the scripts/checkpoints in the Quick Evaluation table below). Multi-turn environments including TriviaQA, PopQA, ALFWorld, and ScienceWorld are included under `data/` and `configs/latent_memory/`.
+**A:** Multi-turn Weaver GRPO and Trigger GRPO training and evaluation are supported (see `LOAD_WEAVER_PATH=/path/to/weaver_ckpt bash scripts/train/multiturn_trigger_grpo_triviaqa.sh` and the scripts/checkpoints in the Quick Evaluation table below). Multi-turn environments including TriviaQA, PopQA, ALFWorld, and ScienceWorld are included under `data/` and `configs/latent_memory/`.
 
 
 #### Q3: What improvements are included in the latest MemGen codebase?
@@ -30,6 +32,16 @@ Unlike traditional approaches, MemGen generates latent memory tokens directly wi
 **A:** In the previous version, single-turn training did not use the ChatML template (for both the baseline and MemGen), which led to lower performance. In addition, we identified a small but impactful formatting issue: for the 1.5B model, whether the prompt ends with `\boxed{}` followed by `.` or `\n` significantly affects performance. In particular, appending  `\n` after *“Put your answer within \boxed{}”* can noticeably degrade results compared with appending `.`. While surprising, this behavior was consistent in our tests. The updated codebase consistently applies the ChatML template across all datasets and resolves these formatting inconsistencies. We still observe stable performance gains from MemGen under this unified setup.
 
 We apologize for any inconvenience caused by the earlier version.
+
+
+#### Q4: Why is training or inference slow?
+
+**A:** We sincerely apologize—the initial release did have several efficiency bottlenecks. Through continuous optimization (including event-batched Weaver SFT via `model.fast_sft`, KV-cache reuse during decoding, batched left-padded evaluation, and `sdpa` / `bf16` with gradient checkpointing), both training and inference speed are now significantly faster (see [#20](https://github.com/bingreeky/MemGen/issues/20) for discussion). Please make sure to pull the latest `main` branch and use the updated scripts.
+
+
+#### Q5: What about other checkpoints?
+
+**A:** We are genuinely committed to boosting reproducibility—**which is why we continuously release and maintain the full trio of (1) checkpoints, (2) one-click training scripts to reproduce each checkpoint, and (3) one-click evaluation scripts** in the Quick Evaluation table below (we hope those who have tried them have found them reliable). We will continue rolling out further optimizations and updates, and we sincerely apologize for any inconvenience caused along the way!
 
 ## 🌎 Setup
 
