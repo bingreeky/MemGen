@@ -20,16 +20,20 @@ TRIGGER_MODEL="${TRIGGER_MODEL:-${REASONER_MODEL}}"
 ATTN_IMPL="${ATTN_IMPL:-sdpa}"
 
 DATASET_NAME="kodcode"
+SEED="${SEED:-42}"
+
+# Ensure training uses the built-in strictly disjoint seed=42 KodCode split (7,000 / 1,000 / 2,000)
+unset MEMGEN_SFT_TRAIN MEMGEN_SFT_VALID
 
 MAX_PROMPT_AUG_NUM=1
-MAX_INFERENCE_AUG_NUM=3
+MAX_INFERENCE_AUG_NUM=5
 PROMPT_LATENTS_LEN=4
 INFERENCE_LATENTS_LEN=4
 LORA_TARGET_MODULES="${LORA_TARGET_MODULES:-[q_proj,v_proj]}"
 
-BATCH_SIZE="${BATCH_SIZE:-2}"
-GRAD_ACCUM="${GRAD_ACCUM:-4}"
-LEARNING_RATE="${LEARNING_RATE:-1e-5}"
+BATCH_SIZE="${BATCH_SIZE:-4}"
+GRAD_ACCUM="${GRAD_ACCUM:-2}"
+LEARNING_RATE="${LEARNING_RATE:-2e-5}"
 NUM_EPOCHS="${NUM_EPOCHS:-2}"
 MAX_LENGTH="${MAX_LENGTH:-2048}"
 
@@ -40,6 +44,7 @@ python -m accelerate.commands.launch \
     main.py \
     --cfg-path "configs/latent_memory/${DATASET_NAME}.yaml" \
     --options \
+    run.seed "${SEED}" \
     model.model_name "${REASONER_MODEL}" \
     model.attn_implementation "${ATTN_IMPL}" \
     model.load_model_path null \

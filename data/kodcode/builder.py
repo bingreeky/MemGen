@@ -18,13 +18,14 @@ class KodCodeBuilder(BaseBuilder):
         train_ratio, valid_ratio, test_ratio = self.config.get("train_ratio"), self.config.get("valid_ratio"), self.config.get("test_ratio")
         assert train_ratio + valid_ratio + test_ratio == 1
         
+        seed = int(self.config.get("seed", 42))
         all_size = len(all_correct_dataset)
         test_size = int(all_size * test_ratio)
-        split = all_correct_dataset.train_test_split(test_size=test_size, shuffle=True)
+        split = all_correct_dataset.train_test_split(test_size=test_size, shuffle=True, seed=seed)
         train_valid_dataset, test_dataset = split["train"], split["test"]
         
         valid_size = int(len(train_valid_dataset) * valid_ratio / (train_ratio + valid_ratio))
-        split = train_valid_dataset.train_test_split(test_size=valid_size, shuffle=True)
+        split = train_valid_dataset.train_test_split(test_size=valid_size, shuffle=True, seed=seed)
         train_dataset, valid_dataset = split["train"], split["test"]
         
         # preprocess
